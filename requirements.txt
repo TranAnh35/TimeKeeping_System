@@ -5,3 +5,7 @@ tensorflow       # để chạy TFLite interpreter
 face-detection-tflite
 mtcnn-tflite
 flask            # web dashboard để xem chấm công từ xa
+
+# Google Sheets sync (optional)
+gspread>=5.12.0
+google-auth>=2.23.0

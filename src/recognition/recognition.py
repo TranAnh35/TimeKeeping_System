@@ -144,13 +144,18 @@ class FaceRecognizer:
         else:
             self.enable_histogram_eq = enable_histogram_eq
         
+        # Initialize vectorized database
+        self.emb_matrix = None
+        self.label_list = None
+        self.label_indices = {}
+        
         # Load database
         self._load_db()
         
-        print(f"[INT8 Recognizer] Model: {model_path}")
-        print(f"[INT8 Recognizer] Database: {db_path}")
-        print(f"[INT8 Recognizer] Embedding dim: {self._embedding_dim}")
-        print(f"[INT8 Recognizer] Input scale={self._input_scale}, zp={self._input_zero_point}")
+        print(f"[Recognizer] Model: {model_path}")
+        print(f"[Recognizer] Database: {db_path}")
+        print(f"[Recognizer] Embedding dim: {self._embedding_dim}")
+        print(f"[Recognizer] Input: dtype={self._input_dtype}, batch={self.batch_size}")
     
     def _load_db(self):
         """Load database từ file và cập nhật mtime tracking"""
@@ -165,6 +170,35 @@ class FaceRecognizer:
                 print(f"[CẢNH BÁO] Không thể load database: {e}")
                 self.db = {}
                 self._db_mtime = 0.0
+        self._rebuild_vectorized_db()
+
+    def _rebuild_vectorized_db(self):
+        """Build a vectorized matrix and label map from self.db for fast retrieval."""
+        embeddings = []
+        labels = []
+        label_indices = {}
+        
+        idx = 0
+        for label, embs in self.db.items():
+            arr = np.asarray(embs, dtype=np.float32)
+            if arr.ndim == 1:
+                arr = arr[np.newaxis, :]
+            n_embs = arr.shape[0]
+            if n_embs == 0:
+                continue
+            embeddings.append(arr)
+            labels.extend([label] * n_embs)
+            label_indices[label] = list(range(idx, idx + n_embs))
+            idx += n_embs
+            
+        if embeddings:
+            self.emb_matrix = np.concatenate(embeddings, axis=0)
+            self.label_list = np.array(labels)
+            self.label_indices = label_indices
+        else:
+            self.emb_matrix = np.empty((0, self._embedding_dim), dtype=np.float32)
+            self.label_list = np.array([])
+            self.label_indices = {}
     
     def reload_db_if_changed(self):
         """
@@ -220,13 +254,7 @@ class FaceRecognizer:
 
     def _preprocess(self, face_img):
         """
-        Preprocess face image cho INT8 model.
-        
-        Pipeline:
-        1. Resize về 112x112
-        2. BGR -> RGB
-        3. (Optional) Histogram equalization
-        4. Normalize về [-1, 1] rồi quantize
+        Preprocess face image cho model (INT8 hoặc Float32).
         """
         # Resize
         img = cv2.resize(face_img, (self.input_width, self.input_height))
@@ -240,10 +268,11 @@ class FaceRecognizer:
             img_yuv[:, :, 0] = cv2.equalizeHist(img_yuv[:, :, 0])
             img = cv2.cvtColor(img_yuv, cv2.COLOR_YUV2RGB)
         
-        # Normalize và quantize
+        # Normalize
+        img_float = (img.astype(np.float32) - 127.5) / 127.5
+        
         if self._input_dtype == np.int8:
             # Normalize về [-1, 1] rồi quantize về int8
-            img_float = (img.astype(np.float32) - 127.5) / 127.5
             img = np.clip(
                 img_float / self._input_scale + self._input_zero_point,
                 -128, 127
@@ -251,13 +280,13 @@ class FaceRecognizer:
         elif self._input_dtype == np.uint8:
             img = img.astype(np.uint8)
         else:
-            # Fallback to float32
-            img = (img.astype(np.float32) - 127.5) / 127.5
+            # Float32
+            img = img_float
         
         return img
 
     def _dequantize(self, output):
-        """Dequantize INT8 output về float32"""
+        """Dequantize output nếu cần"""
         if output.dtype in [np.int8, np.uint8]:
             return (output.astype(np.float32) - self._output_zero_point) * self._output_scale
         return output.astype(np.float32)
@@ -278,7 +307,14 @@ class FaceRecognizer:
         # Thread-safe inference
         with self._inference_lock:
             # Fill buffer
-            self._input_buffer[:] = img
+            # Handle batch size > 1 (pad with zeros or duplicate)
+            if self.batch_size > 1:
+                # Reset buffer
+                self._input_buffer.fill(0)
+                # Set first image
+                self._input_buffer[0] = img
+            else:
+                self._input_buffer[0] = img
             
             # Inference
             self.interpreter.set_tensor(self._input_index, self._input_buffer)
@@ -307,43 +343,44 @@ class FaceRecognizer:
         Returns:
             (label, distance) hoặc (None, inf) nếu không match
         """
-        # Thread-safe check db size
-        with self._db_lock:
-            if len(self.db) == 0:
-                return None, float('inf')
-            # Copy db keys to avoid modification during iteration
-            db_snapshot = {k: np.array(v, copy=True) for k, v in self.db.items()}
-        
+        # 1. Get embedding first (heavy inference, no lock needed yet)
         emb = self.get_embedding(face_img)
-        
+        if emb is None:
+             return None, float('inf')
+
         best_label = None
         best_avg_dist = float('inf')
         best_min_dist = float('inf')
         
-        # Iterate over snapshot (thread-safe)
-        for label, embeddings_arr in db_snapshot.items():
-            if embeddings_arr.ndim == 1:
-                embeddings_arr = embeddings_arr[np.newaxis, :]
-            if embeddings_arr.size == 0:
-                continue
+        # 2. Compare with database (fast, needs lock)
+        with self._db_lock:
+            if self.emb_matrix is None or len(self.emb_matrix) == 0:
+                return None, float('inf')
+                
+            # Vectorized distance calculation
+            distances = np.linalg.norm(self.emb_matrix - emb, axis=1)
             
-            # Tính L2 distance
-            distances = np.linalg.norm(embeddings_arr - emb, axis=1)
-            
-            # Top-3 voting
-            top_k = min(3, len(distances))
-            top_distances = np.partition(distances, top_k - 1)[:top_k]
-            avg_dist = float(np.mean(top_distances))
-            min_dist = float(np.min(distances))
-            
-            # Boost nếu có match rất tốt
-            if min_dist < 0.3:
-                avg_dist *= 0.8
-            
-            if avg_dist < best_avg_dist:
-                best_avg_dist = avg_dist
-                best_min_dist = min_dist
-                best_label = label
+            # Vote for each label
+            for label, indices in self.label_indices.items():
+                if not indices:
+                    continue
+                
+                dist_label = distances[indices]
+                
+                # Top-3 voting
+                top_k = min(3, len(dist_label))
+                top_distances = np.partition(dist_label, top_k - 1)[:top_k]
+                avg_dist = float(np.mean(top_distances))
+                min_dist = float(np.min(dist_label))
+                
+                # Boost nếu có match rất tốt
+                if min_dist < 0.3:
+                    avg_dist *= 0.8
+                
+                if avg_dist < best_avg_dist:
+                    best_avg_dist = avg_dist
+                    best_min_dist = min_dist
+                    best_label = label
         
         if best_avg_dist < threshold:
             return best_label, best_min_dist
@@ -358,36 +395,37 @@ class FaceRecognizer:
         Returns:
             (label, confidence, all_results)
         """
-        # Thread-safe snapshot
-        with self._db_lock:
-            if len(self.db) == 0:
-                return None, 0.0, []
-            db_snapshot = {k: np.array(v, copy=True) for k, v in self.db.items()}
-        
         emb = self.get_embedding(face_img)
+        if emb is None:
+            return None, 0.0, []
+            
         results = []
         
-        for label, embeddings_arr in db_snapshot.items():
-            if embeddings_arr.ndim == 1:
-                embeddings_arr = embeddings_arr[np.newaxis, :]
-            if embeddings_arr.size == 0:
-                continue
+        with self._db_lock:
+            if self.emb_matrix is None or len(self.emb_matrix) == 0:
+                return None, 0.0, []
             
-            distances = np.linalg.norm(embeddings_arr - emb, axis=1)
+            distances = np.linalg.norm(self.emb_matrix - emb, axis=1)
             
-            top_k = min(3, len(distances))
-            top_distances = np.partition(distances, top_k - 1)[:top_k]
-            avg_dist = float(np.mean(top_distances))
-            
-            # Convert distance to confidence (0-100%)
-            confidence = max(0.0, (threshold - avg_dist) / threshold) * 100
-            
-            results.append({
-                'label': label,
-                'confidence': confidence,
-                'avg_dist': avg_dist,
-                'min_dist': float(np.min(distances))
-            })
+            for label, indices in self.label_indices.items():
+                if not indices:
+                    continue
+                
+                dist_label = distances[indices]
+                
+                top_k = min(3, len(dist_label))
+                top_distances = np.partition(dist_label, top_k - 1)[:top_k]
+                avg_dist = float(np.mean(top_distances))
+                
+                # Convert distance to confidence (0-100%)
+                confidence = max(0.0, (threshold - avg_dist) / threshold) * 100
+                
+                results.append({
+                    'label': label,
+                    'confidence': confidence,
+                    'avg_dist': avg_dist,
+                    'min_dist': float(np.min(dist_label))
+                })
         
         results.sort(key=lambda x: x['confidence'], reverse=True)
         
@@ -414,6 +452,7 @@ class FaceRecognizer:
             
             # Auto-save (inside lock to prevent race)
             self._save_db_unsafe()
+            self._rebuild_vectorized_db()
         return True
 
     def remove_face(self, label):
@@ -422,6 +461,7 @@ class FaceRecognizer:
             if label in self.db:
                 del self.db[label]
                 self._save_db_unsafe()
+                self._rebuild_vectorized_db()
                 return True
         return False
 

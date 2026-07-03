@@ -1,6 +1,6 @@
 # src/data/__init__.py
 """
-Data layer - Database và storage operations.
+Data layer - Database và Google Sheets sync.
 """
 from .database import (
     init_db,
@@ -20,7 +20,15 @@ from .database import (
     midnight_checkout_all_sessions,
 )
 
+from .google_sheets import (
+    GoogleSheetsSync,
+    init_sheets_sync,
+    get_sheets_sync,
+    stop_sheets_sync,
+)
+
 __all__ = [
+    # Database
     'init_db',
     'get_connection',
     'log_attendance',
@@ -36,4 +44,9 @@ __all__ = [
     'get_anomaly_sessions',
     'sync_employees_with_face_db',
     'midnight_checkout_all_sessions',
+    # Google Sheets
+    'GoogleSheetsSync',
+    'init_sheets_sync',
+    'get_sheets_sync',
+    'stop_sheets_sync',
 ]

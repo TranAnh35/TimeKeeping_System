@@ -67,6 +67,9 @@ class UltraLightFaceDetector:
             # Input shape: [1, 240, 320, 3]
             self.input_shape = (320, 240)  # (width, height)
             
+            # Get input dtype
+            self._input_dtype = self.input_details[0]['dtype']
+            
             # Lấy quantization parameters từ model
             inp_quant = self.input_details[0].get('quantization_parameters', {})
             if inp_quant.get('scales') is not None and len(inp_quant['scales']) > 0:
@@ -92,23 +95,17 @@ class UltraLightFaceDetector:
             # Pre-generate priors
             self._priors_cache = self._generate_priors(self.input_shape)
             
-            print(f"[INT8 Detector] Loaded: {model_path}")
-            print(f"[INT8 Detector] Input: scale={self._input_scale}, zp={self._input_zero_point}")
-            print(f"[INT8 Detector] Priors: {len(self._priors_cache)}")
+            print(f"[Detector] Loaded: {model_path}")
+            print(f"[Detector] Input: dtype={self._input_dtype}, scale={self._input_scale}, zp={self._input_zero_point}")
+            print(f"[Detector] Priors: {len(self._priors_cache)}")
             
         except Exception as e:
-            print(f"[LỖI] INT8 Detection model: {e}")
+            print(f"[LỖI] Detection model: {e}")
             self.interpreter = None
 
-    def _preprocess_int8(self, frame):
+    def _preprocess(self, frame):
         """
-        Preprocess ảnh cho INT8 model.
-        
-        Pipeline:
-        1. Resize về 320x240
-        2. Convert BGR -> RGB
-        3. Normalize về [-1, 1] (float)
-        4. Quantize: int8_value = float_value / scale + zero_point
+        Preprocess ảnh cho model (INT8 hoặc Float32).
         """
         # Resize
         img_resized = cv2.resize(frame, self.input_shape)
@@ -116,23 +113,24 @@ class UltraLightFaceDetector:
         # BGR -> RGB
         img_rgb = cv2.cvtColor(img_resized, cv2.COLOR_BGR2RGB)
         
-        # Normalize về [-1, 1] rồi quantize về int8
-        # normalized_value = (pixel - 127.5) / 127.5 (range [-1, 1])
-        # quantized = normalized_value / scale + zero_point
+        # Normalize về [-1, 1]
         img_float = (img_rgb.astype(np.float32) - 127.5) / 127.5
         
-        # Quantize to int8
-        img_int8 = np.clip(
-            np.round(img_float / self._input_scale + self._input_zero_point),
-            -128, 127
-        ).astype(np.int8)
-        
-        return np.expand_dims(img_int8, axis=0)
+        # Nếu là INT8 model thì quantize
+        if self._input_dtype == np.int8:
+            img_input = np.clip(
+                np.round(img_float / self._input_scale + self._input_zero_point),
+                -128, 127
+            ).astype(np.int8)
+        else:
+            # Float32 model
+            img_input = img_float
+            
+        return np.expand_dims(img_input, axis=0)
 
     def _dequantize_output(self, output, param_idx):
         """
-        Dequantize INT8 output về float32.
-        Formula: float_value = (int8_value - zero_point) * scale
+        Dequantize output nếu cần.
         """
         if output.dtype == np.int8 or output.dtype == np.uint8:
             params = self._output_params[param_idx]
@@ -154,8 +152,8 @@ class UltraLightFaceDetector:
 
         h_img, w_img = frame.shape[:2]
         
-        # 1. Preprocess INT8 (outside lock)
-        img_input = self._preprocess_int8(frame)
+        # 1. Preprocess (outside lock)
+        img_input = self._preprocess(frame)
 
         # 2. Inference (thread-safe)
         with self._inference_lock:

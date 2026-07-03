@@ -10,6 +10,7 @@ Processing modules - Frame & Face Processing.
 from .frame_skip import AdaptiveFrameSkip, FixedFrameSkip, create_frame_skip
 from .display import DisplayHandler, FaceStatus
 from .attendance import AttendanceTracker, AttendanceAction, ProcessResult
+from .tracker import FaceTracker, TrackedFace, is_good_face
 
 __all__ = [
     'AdaptiveFrameSkip',
@@ -20,4 +21,7 @@ __all__ = [
     'AttendanceTracker',
     'AttendanceAction',
     'ProcessResult',
+    'FaceTracker',
+    'TrackedFace',
+    'is_good_face',
 ]

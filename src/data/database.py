@@ -15,6 +15,25 @@ DB_PATH = "attendance.db"
 # Lock để đảm bảo thread-safe khi write
 _db_lock = threading.Lock()
 
+
+def _sync_to_sheets(name: str, event_type: str, timestamp: datetime = None):
+    """
+    Helper: Sync attendance event to Google Sheets (non-blocking).
+    Fails silently if Sheets not configured.
+    """
+    try:
+        from .google_sheets import get_sheets_sync
+        sheets = get_sheets_sync()
+        if sheets and sheets.is_connected:
+            sheets.queue_event(
+                name=name,
+                event_type=event_type,
+                timestamp=timestamp
+            )
+    except Exception:
+        pass  # Never fail attendance logging due to Sheets
+
+
 def get_connection():
     """
     Tạo kết nối MỚI đến database mỗi lần gọi.
@@ -127,6 +146,10 @@ def check_in(name):
     ''', (name, now, now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")))
     
     conn.commit()
+    
+    # Sync to Google Sheets
+    _sync_to_sheets(name, 'CHECK_IN', now)
+    
     conn.close()
     return 'check_in'
 
@@ -160,6 +183,10 @@ def check_out(name):
     ''', (name, now, now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")))
     
     conn.commit()
+    
+    # Sync to Google Sheets
+    _sync_to_sheets(name, 'CHECK_OUT', now)
+    
     conn.close()
     return 'check_out'
 

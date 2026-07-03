@@ -39,6 +39,7 @@ try:
     from .core.model_factory import create_detector, create_recognizer
     from .processing import create_frame_skip, DisplayHandler, FaceStatus
     from .processing import AttendanceTracker, AttendanceAction
+    from .processing import FaceTracker, is_good_face
     from .data.database import (
         log_attendance, add_employee, remove_employee,
         sync_employees_with_face_db, init_db,
@@ -49,6 +50,7 @@ except ImportError:
     from core.model_factory import create_detector, create_recognizer
     from processing import create_frame_skip, DisplayHandler, FaceStatus
     from processing import AttendanceTracker, AttendanceAction
+    from processing import FaceTracker, is_good_face
     from data.database import (
         log_attendance, add_employee, remove_employee,
         sync_employees_with_face_db, init_db,
@@ -381,6 +383,19 @@ def main():
     # === 1. KHỞI TẠO DATABASE ===
     init_db()
     
+    # === 1.5. GOOGLE SHEETS SYNC (nếu enabled) ===
+    sheets_sync = None
+    if settings.ENABLE_GOOGLE_SHEETS:
+        from src.data import init_sheets_sync
+        sheets_sync = init_sheets_sync(
+            settings.GOOGLE_CREDENTIALS_PATH,
+            settings.GOOGLE_SHEET_ID
+        )
+        if sheets_sync:
+            print(f"📊 Google Sheets: Connected")
+        else:
+            print(f"📊 Google Sheets: Failed to connect (continuing without sync)")
+    
     # === 2. CAMERA ===
     camera_config = CameraConfig(
         width=settings.CAMERA_WIDTH,
@@ -430,6 +445,9 @@ def main():
         cooldown_seconds=settings.COOLDOWN_SECONDS
     )
     attendance.set_attendance_callback(log_attendance)
+    
+    # Face tracker
+    face_tracker = FaceTracker(max_disappeared=5, distance_threshold=60.0)
     
     # === 6. STARTUP INFO ===
     print_startup_info(recognizer, sync_result)
@@ -502,65 +520,129 @@ def main():
             if settings.ENABLE_CENTER_ROI:
                 roi_bounds = display.draw_center_roi(frame, settings.CENTER_ROI_RATIO)
             
+            # --- Update Tracker ---
+            tracked_faces = face_tracker.update(detections, current_time)
+            
             # --- Process faces ---
             recognized_this_frame = set()
             
-            for det in detections:
-                x, y, w, h = det['box']
-                
-                # Skip too small faces
-                if w < 60 or h < 60:
+            for track_id, track in list(tracked_faces.items()):
+                # Only draw and process tracks visible in the current frame
+                if track.last_seen != current_time:
                     continue
+                    
+                x, y, w, h = track.box
                 
-                face = frame[y:y+h, x:x+w]
-                if face.size == 0:
-                    continue
-                
-                # Center ROI check
+                # Check Center ROI
+                in_roi = True
                 if roi_bounds and not display.is_in_roi((x, y, w, h), roi_bounds):
+                    in_roi = False
                     display.draw_face(frame, (x, y, w, h), FaceStatus.OUTSIDE_ROI)
-                    continue
-                
-                # Recognition
-                label, distance = recognizer.recognize(
-                    face, 
-                    threshold=settings.RECOGNITION_THRESHOLD
-                )
-                
-                if label is None:
-                    display.draw_face(
-                        frame, (x, y, w, h), 
-                        FaceStatus.UNKNOWN, 
-                        distance=distance
-                    )
                     
-                else:
-                    # Recognized -> process attendance
-                    recognized_this_frame.add(label)
-                    
-                    result = attendance.process_face(label, current_time)
-                    
-                    if result.is_holding:
-                        display.draw_hold_progress(
-                            frame, (x, y, w, h),
-                            result.hold_progress,
-                            result.hold_remaining,
-                            label
-                        )
-                    else:
+                if in_roi:
+                    # Crop face and add to crops if it's high quality
+                    face_crop = frame[y:y+h, x:x+w]
+                    if face_crop.size > 0 and not track.is_recognized and not track.is_unknown:
+                        is_good, brightness, blur, score = is_good_face(face_crop)
+                        if is_good:
+                            track.add_crop(face_crop, score)
+                            
+                    # Fallback for no good crops after 3 seconds
+                    if len(track.crops) == 0 and not track.is_recognized and not track.is_unknown:
+                        duration = current_time - track.start_time
+                        if duration >= 3.0:
+                            face_crop = frame[y:y+h, x:x+w]
+                            if face_crop.size > 0:
+                                track.add_crop(face_crop, 0.0) # low fallback score
+                                
+                    # State machine for tracked face
+                    if track.is_recognized:
+                        recognized_this_frame.add(track.recognized_label)
+                        # Check if label is in cooldown (to show cooldown status)
+                        if attendance.cooldown_tracker.is_in_cooldown(track.recognized_label, current_time):
+                            display.draw_face(
+                                frame, (x, y, w, h),
+                                FaceStatus.RECOGNIZED,
+                                name=f"{track.recognized_label} (cooldown)",
+                                distance=track.recognized_distance
+                            )
+                        else:
+                            display.draw_face(
+                                frame, (x, y, w, h),
+                                FaceStatus.RECOGNIZED,
+                                name=track.recognized_label,
+                                distance=track.recognized_distance
+                            )
+                            
+                    elif track.is_unknown:
                         display.draw_face(
                             frame, (x, y, w, h),
-                            FaceStatus.RECOGNIZED,
-                            name=label,
-                            distance=distance
+                            FaceStatus.UNKNOWN
                         )
-                    
-                    if result.should_log:
-                        symbol = "🟢" if result.action == AttendanceAction.CHECK_IN else "🔴"
-                        logger.info(f"{symbol} {label} - {result.action.value.upper().replace('_', '-')}")
                         
-                        if not settings.HEADLESS_MODE:
-                            display.draw_check_status(frame, result.action.value)
+                    else:
+                        # Holding / Scanning phase
+                        duration = current_time - track.start_time
+                        if duration < settings.HOLD_TIME_SECONDS:
+                            progress = min(duration / settings.HOLD_TIME_SECONDS, 1.0)
+                            remaining = max(0.0, settings.HOLD_TIME_SECONDS - duration)
+                            display.draw_hold_progress(
+                                frame, (x, y, w, h),
+                                progress,
+                                remaining,
+                                "Scanning..."
+                            )
+                        else:
+                            # 1.5s reached, execute recognition ONCE
+                            # (or retry if we still don't have any crops)
+                            if len(track.crops) > 0:
+                                # Run recognition on up to 3 crops
+                                results = []
+                                for score, crop in track.crops:
+                                    label, dist = recognizer.recognize(
+                                        crop,
+                                        threshold=settings.RECOGNITION_THRESHOLD
+                                    )
+                                    if label is not None:
+                                        results.append((label, dist))
+                                        
+                                if len(results) > 0:
+                                    # Voting
+                                    labels = [r[0] for r in results]
+                                    from collections import Counter
+                                    best_label, count = Counter(labels).most_common(1)[0]
+                                    
+                                    # Average distance for best label
+                                    avg_dist = np.mean([r[1] for r in results if r[0] == best_label])
+                                    
+                                    track.is_recognized = True
+                                    track.recognized_label = best_label
+                                    track.recognized_distance = avg_dist
+                                    recognized_this_frame.add(best_label)
+                                    
+                                    # Process attendance
+                                    res = attendance.process_face(best_label, current_time)
+                                    if res.should_log:
+                                        track.is_logged = True
+                                        symbol = "🟢" if res.action == AttendanceAction.CHECK_IN else "🔴"
+                                        logger.info(f"{symbol} {best_label} - {res.action.value.upper().replace('_', '-')}")
+                                        if not settings.HEADLESS_MODE:
+                                            display.draw_check_status(frame, res.action.value)
+                                    else:
+                                        # Cooldown
+                                        track.is_logged = True
+                                else:
+                                    # No label recognized from any crop
+                                    track.is_unknown = True
+                            else:
+                                # We reached 1.5s but don't have any crops yet.
+                                # Show Scanning progress at 100% and wait for a crop.
+                                display.draw_hold_progress(
+                                    frame, (x, y, w, h),
+                                    1.0,
+                                    0.0,
+                                    "Scanning (processing)..."
+                                )
             
             # Cleanup trackers
             attendance.cleanup_frame(recognized_this_frame)
@@ -596,6 +678,11 @@ def main():
         print("\n🛑 Đã dừng (Ctrl+C)")
     
     finally:
+        # Cleanup Google Sheets sync
+        if sheets_sync:
+            from src.data import stop_sheets_sync
+            stop_sheets_sync()
+        
         camera.release()
         if not settings.HEADLESS_MODE:
             cv2.destroyAllWindows()

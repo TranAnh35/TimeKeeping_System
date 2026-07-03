@@ -72,6 +72,11 @@ class Settings:
     CENTER_ROI_RATIO: float = 0.6
     ENABLE_MIDNIGHT_CHECKOUT: bool = True
     
+    # === GOOGLE SHEETS ===
+    ENABLE_GOOGLE_SHEETS: bool = False
+    GOOGLE_SHEET_ID: str = ""
+    GOOGLE_CREDENTIALS_PATH: str = "src/config/credentials/google_service_account.json"
+    
     def __post_init__(self):
         """Tính toán giá trị phụ thuộc platform."""
         self._load_from_json()
@@ -140,6 +145,18 @@ class Settings:
     @property
     def web_port(self) -> int:
         return self.WEB_PORT
+    
+    @property
+    def enable_google_sheets(self) -> bool:
+        return self.ENABLE_GOOGLE_SHEETS
+    
+    @property
+    def google_sheet_id(self) -> str:
+        return self.GOOGLE_SHEET_ID
+    
+    @property
+    def google_credentials_path(self) -> str:
+        return self.GOOGLE_CREDENTIALS_PATH
 
 
 # === SINGLETON ===
