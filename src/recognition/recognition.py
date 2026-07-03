@@ -17,6 +17,8 @@ import sys
 import pickle
 import threading
 import platform as _platform
+from dataclasses import dataclass
+from typing import Optional
 
 # Support both direct script execution and module import
 try:
@@ -46,6 +48,20 @@ DEFAULT_OUTPUT_ZERO_POINT = 0
 
 # Platform detection
 _IS_PI = _platform.system() == "Linux" and os.path.exists("/proc/device-tree/model")
+
+# Decision defaults. Tune these with a real camera validation set.
+DEFAULT_MATCH_MARGIN = 0.04
+STRONG_MATCH_DISTANCE = 0.35
+
+@dataclass
+class RecognitionDecision:
+    """Detailed recognition result for threshold and margin based decisions."""
+    label: Optional[str]
+    score: float
+    min_dist: float
+    margin: float
+    accepted: bool
+    candidates: list
 
 
 class FaceRecognizer:
@@ -332,105 +348,101 @@ class FaceRecognizer:
         
         return emb
 
-    def recognize(self, face_img, threshold=0.6):
-        """
-        Nhận diện khuôn mặt.
-        
-        Args:
-            face_img: BGR image
-            threshold: Ngưỡng distance (nhỏ hơn = match)
-            
-        Returns:
-            (label, distance) hoặc (None, inf) nếu không match
-        """
-        # 1. Get embedding first (heavy inference, no lock needed yet)
-        emb = self.get_embedding(face_img)
-        if emb is None:
-             return None, float('inf')
-
-        best_label = None
-        best_avg_dist = float('inf')
-        best_min_dist = float('inf')
-        
-        # 2. Compare with database (fast, needs lock)
+    def _rank_embedding(self, emb):
+        """Rank registered labels by top-k average embedding distance."""
         with self._db_lock:
             if self.emb_matrix is None or len(self.emb_matrix) == 0:
-                return None, float('inf')
-                
-            # Vectorized distance calculation
+                return []
+
             distances = np.linalg.norm(self.emb_matrix - emb, axis=1)
-            
-            # Vote for each label
+            results = []
+
             for label, indices in self.label_indices.items():
                 if not indices:
                     continue
-                
+
                 dist_label = distances[indices]
-                
-                # Top-3 voting
                 top_k = min(3, len(dist_label))
                 top_distances = np.partition(dist_label, top_k - 1)[:top_k]
-                avg_dist = float(np.mean(top_distances))
-                min_dist = float(np.min(dist_label))
-                
-                # Boost nếu có match rất tốt
-                if min_dist < 0.3:
-                    avg_dist *= 0.8
-                
-                if avg_dist < best_avg_dist:
-                    best_avg_dist = avg_dist
-                    best_min_dist = min_dist
-                    best_label = label
-        
-        if best_avg_dist < threshold:
-            return best_label, best_min_dist
-        
-        return None, best_min_dist
+                score = float(np.mean(top_distances))
+
+                results.append({
+                    'label': label,
+                    'score': score,
+                    'avg_dist': score,
+                    'min_dist': float(np.min(dist_label)),
+                    'embedding_count': int(len(dist_label))
+                })
+
+        results.sort(key=lambda item: item['score'])
+        return results
+
+    def recognize_detailed(self, face_img, threshold=0.6, min_margin=DEFAULT_MATCH_MARGIN):
+        """
+        Recognize a face and return a detailed decision.
+
+        The selected label must pass the distance threshold and, when there are
+        multiple registered identities, be separated from the runner-up by a
+        configurable margin. This keeps all decision logic in one place.
+        """
+        emb = self.get_embedding(face_img)
+        if emb is None:
+            return RecognitionDecision(None, float('inf'), float('inf'), 0.0, False, [])
+
+        ranked = self._rank_embedding(emb)
+        if not ranked:
+            return RecognitionDecision(None, float('inf'), float('inf'), 0.0, False, [])
+
+        best = ranked[0]
+        second_score = ranked[1]['score'] if len(ranked) > 1 else float('inf')
+        margin = second_score - best['score']
+
+        passes_threshold = best['score'] < threshold
+        passes_margin = margin >= min_margin or best['min_dist'] <= STRONG_MATCH_DISTANCE
+        accepted = passes_threshold and passes_margin
+        label = best['label'] if accepted else None
+
+        return RecognitionDecision(
+            label=label,
+            score=best['score'],
+            min_dist=best['min_dist'],
+            margin=margin,
+            accepted=accepted,
+            candidates=ranked
+        )
+
+    def recognize(self, face_img, threshold=0.6):
+        """
+        Recognize a face.
+
+        Returns:
+            (label, score) where score is the top-k average distance used for
+            the threshold decision. Lower is better.
+        """
+        decision = self.recognize_detailed(face_img, threshold=threshold)
+        if decision.accepted:
+            return decision.label, decision.score
+        return None, decision.score
 
     def recognize_with_confidence(self, face_img, threshold=0.6):
         """
-        Nhận diện với confidence score.
-        Thread-safe với db_lock.
-        
+        Recognize with confidence score.
+
         Returns:
             (label, confidence, all_results)
         """
-        emb = self.get_embedding(face_img)
-        if emb is None:
-            return None, 0.0, []
-            
+        decision = self.recognize_detailed(face_img, threshold=threshold)
         results = []
-        
-        with self._db_lock:
-            if self.emb_matrix is None or len(self.emb_matrix) == 0:
-                return None, 0.0, []
-            
-            distances = np.linalg.norm(self.emb_matrix - emb, axis=1)
-            
-            for label, indices in self.label_indices.items():
-                if not indices:
-                    continue
-                
-                dist_label = distances[indices]
-                
-                top_k = min(3, len(dist_label))
-                top_distances = np.partition(dist_label, top_k - 1)[:top_k]
-                avg_dist = float(np.mean(top_distances))
-                
-                # Convert distance to confidence (0-100%)
-                confidence = max(0.0, (threshold - avg_dist) / threshold) * 100
-                
-                results.append({
-                    'label': label,
-                    'confidence': confidence,
-                    'avg_dist': avg_dist,
-                    'min_dist': float(np.min(dist_label))
-                })
-        
+
+        for item in decision.candidates:
+            confidence = max(0.0, (threshold - item['score']) / threshold) * 100
+            item = dict(item)
+            item['confidence'] = confidence
+            results.append(item)
+
         results.sort(key=lambda x: x['confidence'], reverse=True)
-        
-        if results and results[0]['confidence'] > 0:
-            return results[0]['label'], results[0]['confidence'], results
+        if decision.accepted:
+            return decision.label, results[0]['confidence'], results
         return None, 0.0, results
 
     def add_face(self, label, face_img):
@@ -492,12 +504,17 @@ class FaceRecognizer:
             return len(self.db), total_embeddings
 
     def _save_db_unsafe(self, db_path=None):
-        """Internal save - caller must hold _db_lock"""
+        """Internal save - caller must hold _db_lock."""
         if db_path is None:
             db_path = self.db_path
-        with open(db_path, "wb") as f:
-            pickle.dump(self.db, f)
-        # Update mtime để tránh self-reload
+
+        tmp_path = f"{db_path}.tmp"
+        with open(tmp_path, "wb") as f:
+            pickle.dump(self.db, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(tmp_path, db_path)
         self._db_mtime = os.path.getmtime(db_path)
 
     def save_db(self, db_path=None):

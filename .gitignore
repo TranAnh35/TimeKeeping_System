@@ -2,3 +2,9 @@ dataset/
 *.csv
 __pycache__/
 *.npy
+*.log
+attendance.db
+face_db*.pkl
+face_db*.tmp
+src/config/credentials/*.json
+

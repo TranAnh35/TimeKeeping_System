@@ -44,6 +44,7 @@ class Settings:
     COOLDOWN_SECONDS: int = 300          # 5 phút giữa 2 lần check-in/out
     HOLD_TIME_SECONDS: float = 1.5       # Giữ mặt 1.5s để confirm
     RECOGNITION_THRESHOLD: float = 0.55  # Ngưỡng nhận diện
+    RECOGNITION_MARGIN: float = 0.04     # Minimum separation from second-best match
     
     # === WEB SERVER ===
     ENABLE_WEB_SERVER: bool = True
@@ -113,6 +114,10 @@ class Settings:
     @property
     def recognition_threshold(self) -> float:
         return self.RECOGNITION_THRESHOLD
+
+    @property
+    def recognition_margin(self) -> float:
+        return self.RECOGNITION_MARGIN
     
     @property
     def headless_mode(self) -> bool:

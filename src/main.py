@@ -103,7 +103,12 @@ Examples:
         metavar='VALUE',
         help=f'Recognition threshold (default: {settings.RECOGNITION_THRESHOLD})'
     )
-    
+    parser.add_argument(
+        '--margin',
+        type=float,
+        metavar='VALUE',
+        help=f'Minimum score gap from second-best match (default: {settings.RECOGNITION_MARGIN})'
+    )    
     # Web server
     parser.add_argument(
         '--no-web',
@@ -176,7 +181,9 @@ def apply_arguments(args):
     if args.threshold is not None:
         settings.RECOGNITION_THRESHOLD = args.threshold
         changes.append(f"Threshold: {args.threshold}")
-    
+    if args.margin is not None:
+        settings.RECOGNITION_MARGIN = args.margin
+        changes.append(f"Margin: {args.margin}")    
     # Web server
     if args.no_web:
         settings.ENABLE_WEB_SERVER = False
@@ -338,7 +345,6 @@ def handle_keyboard(key: int, frame, detections, recognizer) -> bool:
             choice = input("Nhập tên (Enter=hủy): ").strip()
             if choice:
                 if recognizer.remove_face(choice):
-                    recognizer.save_db()
                     remove_employee(choice)
                     print(f"   ✅ Đã xóa: {choice}")
                 else:
@@ -358,7 +364,6 @@ def handle_keyboard(key: int, frame, detections, recognizer) -> bool:
             name = input("Tên nhân viên: ").strip()
             if name:
                 recognizer.add_face(name, face_reg)
-                recognizer.save_db()
                 add_employee(name)
                 print(f"   ✅ Đã đăng ký: {name}\n")
             
@@ -596,25 +601,31 @@ def main():
                             # 1.5s reached, execute recognition ONCE
                             # (or retry if we still don't have any crops)
                             if len(track.crops) > 0:
-                                # Run recognition on up to 3 crops
-                                results = []
-                                for score, crop in track.crops:
-                                    label, dist = recognizer.recognize(
+                                # Run recognition on up to 3 crops.
+                                decisions = []
+                                for crop_quality, crop in track.crops:
+                                    decision = recognizer.recognize_detailed(
                                         crop,
-                                        threshold=settings.RECOGNITION_THRESHOLD
+                                        threshold=settings.RECOGNITION_THRESHOLD,
+                                        min_margin=settings.RECOGNITION_MARGIN
                                     )
-                                    if label is not None:
-                                        results.append((label, dist))
-                                        
-                                if len(results) > 0:
-                                    # Voting
-                                    labels = [r[0] for r in results]
-                                    from collections import Counter
-                                    best_label, count = Counter(labels).most_common(1)[0]
-                                    
-                                    # Average distance for best label
-                                    avg_dist = np.mean([r[1] for r in results if r[0] == best_label])
-                                    
+                                    if decision.accepted:
+                                        decisions.append(decision)
+
+                                if decisions:
+                                    grouped = {}
+                                    for decision in decisions:
+                                        grouped.setdefault(decision.label, []).append(decision)
+
+                                    best_label, best_decisions = min(
+                                        grouped.items(),
+                                        key=lambda item: (
+                                            -len(item[1]),
+                                            float(np.mean([d.score for d in item[1]]))
+                                        )
+                                    )
+
+                                    avg_dist = float(np.mean([d.score for d in best_decisions]))                                    
                                     track.is_recognized = True
                                     track.recognized_label = best_label
                                     track.recognized_distance = avg_dist
